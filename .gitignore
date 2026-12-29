@@ -6,3 +6,8 @@ cert.der
 key.der
 data/*
 *.env
+
+# Files created by `h3x init` and the running server
+/h3x.toml
+/data/
+.env

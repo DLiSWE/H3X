@@ -1,35 +1,67 @@
 syntax = "proto3";
 package h3x;
 
-// Enum representing all supported frame types.
-// These values match your old FrameType u8 mapping exactly.
+// H3X wire protocol, version 1.
+//
+// Every message on a QUIC bidirectional stream is one `Frame`, written as a
+// varint length prefix followed by the encoded message. A frame may be at most
+// 4 MiB. Each request frame gets exactly one reply frame on the same stream:
+//
+//   AUTH          -> AUTH_ACK                | AUTH_ERROR (error)
+//   EVENT         -> ACK_EVENT (stored)      | NACK (error)
+//   EVENTS_BATCH  -> ACK (all stored)        | NACK (error, none stored)
+//   FETCH_EVENTS  -> EVENTS_BATCH            | NACK (error)
+//   ACK_EVENT     -> ACK                     | NACK (error)
+//   ACK_BATCH     -> ACK (all processed)     | NACK (error, none processed)
+//   PING          -> PONG
+//   STATS         -> STATS_REPLY (stats)     | NACK (error)
+//
+// AUTH must succeed on a connection before anything else is accepted on it.
+
 enum FrameType {
-  FRAME_TYPE_UNSPECIFIED = 0; // default (unused in practice)
-  FRAME_TYPE_PING        = 1;
-  FRAME_TYPE_PONG        = 2;
-  FRAME_TYPE_AUTH        = 3;
-  FRAME_TYPE_EVENT       = 4;
-  FRAME_TYPE_FETCH_EVENTS= 5;
-  FRAME_TYPE_EVENTS_BATCH= 6;
-  FRAME_TYPE_ACK_EVENT   = 7;
-  FRAME_TYPE_ACK         = 8;
-  FRAME_TYPE_NACK        = 9;
-  FRAME_TYPE_AUTH_ACK    = 10;
-  FRAME_TYPE_AUTH_ERROR  = 11;
+  FRAME_TYPE_UNSPECIFIED  = 0;
+  FRAME_TYPE_PING         = 1;
+  FRAME_TYPE_PONG         = 2;
+  FRAME_TYPE_AUTH         = 3;
+  FRAME_TYPE_EVENT        = 4;
+  FRAME_TYPE_FETCH_EVENTS = 5;
+  FRAME_TYPE_EVENTS_BATCH = 6;
+  FRAME_TYPE_ACK_EVENT    = 7;
+  FRAME_TYPE_ACK          = 8;
+  FRAME_TYPE_NACK         = 9;
+  FRAME_TYPE_AUTH_ACK     = 10;
+  FRAME_TYPE_AUTH_ERROR   = 11;
+  FRAME_TYPE_STATS        = 12;
+  FRAME_TYPE_STATS_REPLY  = 13;
+  FRAME_TYPE_ACK_BATCH    = 14;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED     = 0;
+  ERROR_CODE_UNAUTHENTICATED = 1; // no successful AUTH on this connection, or bad credentials
+  ERROR_CODE_FORBIDDEN       = 2; // authenticated, but not for this namespace
+  ERROR_CODE_INVALID         = 3; // malformed or unsupported request
+  ERROR_CODE_TOO_LARGE       = 4; // event over the size limit
+  ERROR_CODE_INTERNAL        = 5; // server-side failure; safe to retry
+  ERROR_CODE_UNAVAILABLE     = 6; // server is shutting down; retry elsewhere or later
 }
 
 // -------- Payload Messages --------
 
-// Sent by client to authenticate itself.
+// Sent by client to authenticate the connection.
 message Auth {
   string client_id = 1;
   string token     = 2;
+  // Namespaces to use on this connection. Each must be registered to the
+  // client. Empty means "all namespaces registered to this client".
   repeated string namespaces = 3;
 }
 
-// Represents a single application event.
+// A single application event.
 message Event {
-  string id         = 1; // UUID as string
+  // Unique within the namespace. Publishing the same id twice stores it once,
+  // which makes publish retries safe. Assigned by the server if empty.
+  string id         = 1;
   string namespace  = 2;
   string type       = 3; // "Error", "Metric", etc.
   string message    = 4;
@@ -38,52 +70,79 @@ message Event {
   map<string,string> metadata = 7;
 }
 
-// Request from client to fetch queued events.
+// Request queued events, oldest first.
 message FetchEvents {
-  repeated string namespaces  = 1;
-  uint32 limit = 2; // optional limit
+  repeated string namespaces = 1;
+  uint32 limit   = 2; // maximum events to return; 0 = no limit
+  // If nothing is queued, wait up to this long for an event to arrive before
+  // replying with an empty batch. 0 = reply immediately.
+  uint32 wait_ms = 3;
 }
 
-// Acknowledges receipt of a specific event.
+// Client -> server: this delivered event is processed, delete it.
+// Server -> client: this published event is durably stored.
 message AckEvent {
-  string namespace  = 1;
-  string event_id   = 2; // UUID as string
+  string namespace = 1;
+  string event_id  = 2;
 }
 
-// Batch of events sent from server to client.
+// Client -> server: all of these delivered events are processed, delete them.
+// Cheaper than one ACK_EVENT each: the server deletes them in one transaction.
+message AckBatch {
+  repeated AckEvent acks = 1;
+}
+
+// Server -> client: fetched events. Client -> server: events to publish.
 message EventsBatch {
   repeated Event events = 1;
 }
 
-// Ping Pong
 message Ping {
   uint64 timestamp_ms = 1; // client send time
-  uint64 seq          = 2; // optional sequence/nonce
+  uint64 seq          = 2;
 }
 
 message Pong {
   uint64 echo_timestamp_ms = 1; // echoed from Ping.timestamp_ms
-  uint64 server_time_ms    = 2; // optional server clock
+  uint64 server_time_ms    = 2;
   uint64 seq               = 3; // echoed seq
+}
+
+// Carried by NACK and AUTH_ERROR frames.
+message Error {
+  ErrorCode code    = 1;
+  string    message = 2;
+}
+
+message NamespaceStats {
+  string namespace = 1;
+  uint64 queued    = 2; // stored and not yet acked (includes in_flight)
+  uint64 in_flight = 3; // delivered to a consumer and awaiting its ack
+}
+
+// Queue depth for the namespaces granted to this connection.
+message Stats {
+  repeated NamespaceStats namespaces = 1;
 }
 
 // -------- Envelope --------
 
-// The main transport frame.
-// All data is sent as a length-delimited Frame over the stream.
 message Frame {
-  uint32 version    = 1; // Protocol version
-  uint32 stream_id  = 2; // Logical stream ID
+  uint32 version    = 1; // Protocol version; must be 1
+  uint32 stream_id  = 2; // Opaque to the server; echoed in the reply
   FrameType type    = 3; // Kind of payload
 
-  // Exactly one payload should be set per frame.
+  // At most one payload per frame.
   oneof payload {
     Auth        auth         = 10;
     Event       event        = 11;
     FetchEvents fetch_events = 12;
     EventsBatch events_batch = 13;
     AckEvent    ack_event    = 14;
-    Ping        ping          = 15; // NEW
-    Pong        pong          = 16; // NEW
+    Ping        ping         = 15;
+    Pong        pong         = 16;
+    Error       error        = 17;
+    Stats       stats        = 18;
+    AckBatch    ack_batch    = 19;
   }
 }
