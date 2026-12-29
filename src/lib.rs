@@ -15,5 +15,5 @@ pub mod tls;
 pub use client::{Client, ClientConfig, Error, Subscription};
 pub use config::Config;
 pub use protocol::h3x::{ErrorCode, Event, NamespaceStats};
-pub use server::Server;
+pub use server::{Server, ServerHandle};
 pub use tls::Roots;

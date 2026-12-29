@@ -3,9 +3,9 @@
 //! Nothing here touches the network, so the whole protocol can be tested by
 //! calling `handle` directly.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use prost::Message;
 use tokio_util::sync::CancellationToken;
@@ -13,33 +13,56 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Limits;
 use crate::protocol::frame::{MAX_BATCH_BYTES, MAX_EVENT_BYTES};
 use crate::protocol::h3x::{
-    AckEvent, ErrorCode, Event, EventsBatch, FetchEvents, Frame, FrameType, Ping, Pong, Stats,
-    frame::Payload,
+    AckEvent, Affected, DeadLetters, ErrorCode, Event, EventsBatch, FetchEvents, Frame, FrameType,
+    Ping, Pong, Stats, frame::Payload,
 };
 use crate::protocol::{PROTO_VERSION, now_ms, valid_event_id, valid_namespace};
-use crate::state::queue::{EventQueue, Owner};
+use crate::state::queue::{EventQueue, Owner, QueueError};
 use crate::state::registry::{Granted, Registry, Session};
 
 /// Everything a request handler needs; shared by all connections.
 pub struct Context {
-    pub registry: Registry,
+    /// Replaced as a whole when the configuration is reloaded.
+    registry: RwLock<Arc<Registry>>,
     pub queue: EventQueue,
     pub limits: Limits,
     /// Cancelled when the server starts shutting down.
     pub shutdown: CancellationToken,
     /// Requests currently being handled.
     pub active: AtomicUsize,
+    /// Connections currently open.
+    pub connections: AtomicUsize,
+    /// Connections refused because `max_connections` was reached.
+    pub refused_connections: AtomicU64,
+    /// Auth frames that were refused.
+    pub auth_failures: AtomicU64,
+    pub started: Instant,
 }
 
 impl Context {
     pub fn new(registry: Registry, queue: EventQueue, limits: Limits) -> Arc<Self> {
         Arc::new(Self {
-            registry,
+            registry: RwLock::new(Arc::new(registry)),
             queue,
             limits,
             shutdown: CancellationToken::new(),
             active: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
+            refused_connections: AtomicU64::new(0),
+            auth_failures: AtomicU64::new(0),
+            started: Instant::now(),
         })
+    }
+
+    /// The clients currently allowed to connect.
+    pub fn registry(&self) -> Arc<Registry> {
+        self.registry.read().unwrap().clone()
+    }
+
+    /// Replace the set of clients. Connections whose client was removed, or
+    /// whose token or namespaces no longer match, must authenticate again.
+    pub fn set_registry(&self, registry: Registry) {
+        *self.registry.write().unwrap() = Arc::new(registry);
     }
 }
 
@@ -98,6 +121,14 @@ async fn dispatch(frame: Frame, session: &Session, ctx: &Context) -> Outcome {
     let Some(granted) = session.granted.read().await.clone() else {
         return Outcome::unauthenticated("authenticate before sending other requests");
     };
+    // The clients may have been changed by a config reload since this
+    // connection authenticated.
+    if !ctx.registry().still_grants(&granted) {
+        *session.granted.write().await = None;
+        return Outcome::unauthenticated(
+            "this client's credentials or namespaces were changed; authenticate again",
+        );
+    }
 
     let accepts_new_work = !matches!(
         kind,
@@ -124,7 +155,14 @@ async fn dispatch(frame: Frame, session: &Session, ctx: &Context) -> Outcome {
         }
         (FrameType::Stats, _) => stats(&granted, ctx),
         (
-            FrameType::Event
+            FrameType::DeadList | FrameType::DeadRequeue | FrameType::DeadPurge,
+            Some(Payload::DeadLetters(request)),
+        ) => dead_letters(kind, request, &granted, ctx).await,
+        (
+            FrameType::DeadList
+            | FrameType::DeadRequeue
+            | FrameType::DeadPurge
+            | FrameType::Event
             | FrameType::EventsBatch
             | FrameType::FetchEvents
             | FrameType::AckEvent
@@ -146,7 +184,7 @@ async fn auth(frame: Frame, session: &Session, ctx: &Context) -> Outcome {
         return Outcome::unauthenticated("Auth frame is missing its payload");
     };
 
-    match ctx.registry.authorize(&auth) {
+    match ctx.registry().authorize(&auth) {
         Some(granted) => {
             tracing::info!(client_id = %granted.client_id, namespaces = ?granted.namespaces, "client authenticated");
             *session.granted.write().await = Some(granted);
@@ -154,6 +192,7 @@ async fn auth(frame: Frame, session: &Session, ctx: &Context) -> Outcome {
         }
         None => {
             tracing::warn!(client_id = %auth.client_id, "authentication failed");
+            ctx.auth_failures.fetch_add(1, Ordering::Relaxed);
             *session.granted.write().await = None;
             // Deliberately does not say which part was wrong.
             Outcome::unauthenticated(
@@ -214,14 +253,17 @@ fn check_event(event: &Event, granted: &Granted) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Store events; returns once they are on disk.
+/// Store events; returns once they are committed.
 async fn store(events: Vec<Event>, ctx: &Context) -> Result<Vec<String>, Refusal> {
-    ctx.queue.enqueue(events).await.map_err(|e| {
-        tracing::error!(error = %e, "failed to store events");
-        (
-            ErrorCode::Internal,
-            "the server could not store the event".to_string(),
-        )
+    ctx.queue.enqueue(events).await.map_err(|e| match e {
+        QueueError::Full { .. } => (ErrorCode::QueueFull, e.to_string()),
+        _ => {
+            tracing::error!(error = %e, "failed to store events");
+            (
+                ErrorCode::Internal,
+                "the server could not store the event".to_string(),
+            )
+        }
     })
 }
 
@@ -305,6 +347,52 @@ async fn ack_events(acks: Vec<AckEvent>, granted: &Granted, ctx: &Context) -> Ou
         Err(e) => {
             tracing::error!(error = %e, "failed to delete acked events");
             Outcome::nack(ErrorCode::Internal, "the server could not record the ack")
+        }
+    }
+}
+
+/// List, requeue or purge the dead letters of one namespace.
+async fn dead_letters(
+    kind: FrameType,
+    request: DeadLetters,
+    granted: &Granted,
+    ctx: &Context,
+) -> Outcome {
+    let namespace = request.namespace.as_str();
+    if !granted.allows(namespace) {
+        return Outcome::nack(
+            ErrorCode::Forbidden,
+            format!("not authorized for namespace {namespace:?}"),
+        );
+    }
+
+    let changed = match kind {
+        FrameType::DeadList => {
+            let events = ctx
+                .queue
+                .dead_letters(namespace, request.limit as usize, MAX_BATCH_BYTES);
+            return Outcome::reply(Frame::new(
+                FrameType::EventsBatch,
+                Some(Payload::EventsBatch(EventsBatch { events })),
+            ));
+        }
+        FrameType::DeadRequeue => ctx.queue.dead_requeue(namespace, request.event_ids).await,
+        _ => ctx.queue.dead_purge(namespace, request.event_ids).await,
+    };
+
+    match changed {
+        Ok(count) => Outcome::reply(Frame::new(
+            FrameType::Affected,
+            Some(Payload::Affected(Affected {
+                count: count as u64,
+            })),
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, "dead letter operation failed");
+            Outcome::nack(
+                ErrorCode::Internal,
+                "the server could not change the dead letters",
+            )
         }
     }
 }

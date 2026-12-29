@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::protocol::valid_namespace;
+use crate::state::queue::QueueOptions;
 use crate::state::registry::{Registry, hash_token, parse_token_hash};
 
 /// Shortest plaintext token the server will accept in its config.
@@ -27,6 +28,10 @@ pub struct Config {
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
+    pub storage: StorageConfig,
+    /// Monitoring endpoint; absent = none.
+    pub metrics: Option<MetricsConfig>,
+    #[serde(default)]
     pub clients: Vec<ClientConfig>,
 }
 
@@ -39,7 +44,7 @@ pub struct TlsConfig {
     pub key: PathBuf,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     /// Connections served at once; further ones are refused.
@@ -55,6 +60,18 @@ pub struct Limits {
     pub max_fetch_wait_secs: u64,
     /// On shutdown, how long to let in-progress requests finish.
     pub shutdown_grace_secs: u64,
+    /// An event delivered this many times without an ack is moved to its
+    /// namespace's dead letters instead of being delivered again.
+    /// 0 = redeliver forever.
+    pub max_deliveries: u32,
+    /// Most events one namespace may hold. Publishes beyond it are refused
+    /// until consumers catch up. 0 = unlimited.
+    pub max_namespace_events: u64,
+    /// Most bytes of events one namespace may hold. 0 = unlimited.
+    pub max_namespace_bytes: u64,
+    /// Queued events and dead letters older than this are deleted.
+    /// 0 = keep until acked.
+    pub retention_secs: u64,
 }
 
 impl Default for Limits {
@@ -66,6 +83,10 @@ impl Default for Limits {
             visibility_timeout_secs: 30,
             max_fetch_wait_secs: 30,
             shutdown_grace_secs: 5,
+            max_deliveries: 0,
+            max_namespace_events: 0,
+            max_namespace_bytes: 0,
+            retention_secs: 0,
         }
     }
 }
@@ -82,6 +103,40 @@ impl Limits {
     }
     pub fn shutdown_grace(&self) -> Duration {
         Duration::from_secs(self.shutdown_grace_secs)
+    }
+    /// Queue behaviour for these limits, with the default storage settings.
+    pub fn queue_options(&self) -> QueueOptions {
+        QueueOptions {
+            max_deliveries: self.max_deliveries,
+            max_namespace_events: self.max_namespace_events,
+            max_namespace_bytes: self.max_namespace_bytes,
+            retention: Duration::from_secs(self.retention_secs),
+            ..QueueOptions::from(self.visibility_timeout())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// TCP address for the HTTP monitoring endpoint (`/metrics`, `/healthz`).
+    /// It is unauthenticated: keep it on a loopback or private address.
+    pub listen: SocketAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StorageConfig {
+    /// true: a publish is confirmed only once it is on disk. false: it is
+    /// confirmed once written and reaches the disk within about 50 ms, which
+    /// is much faster for one-at-a-time publishers but lets a crash or power
+    /// loss drop the last few milliseconds of confirmed events.
+    pub sync_publish: bool,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self { sync_publish: true }
     }
 }
 
@@ -126,6 +181,37 @@ impl Config {
         config.registry()?; // validates the clients
         config.limits.validate()?;
         Ok(config)
+    }
+
+    /// How the event queue should behave under this configuration.
+    pub fn queue_options(&self) -> QueueOptions {
+        QueueOptions {
+            sync_publish: self.storage.sync_publish,
+            ..self.limits.queue_options()
+        }
+    }
+
+    /// Settings that differ between `self` (running) and `new` and only take
+    /// effect when the server is restarted. Clients and the certificate are
+    /// not among them: a reload applies those.
+    pub fn restart_only_changes(&self, new: &Config) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.listen != new.listen {
+            changed.push("listen");
+        }
+        if self.data_dir != new.data_dir {
+            changed.push("data_dir");
+        }
+        if self.limits != new.limits {
+            changed.push("[limits]");
+        }
+        if self.storage != new.storage {
+            changed.push("[storage]");
+        }
+        if self.metrics != new.metrics {
+            changed.push("[metrics]");
+        }
+        changed
     }
 
     /// Build the client registry, checking every client entry.

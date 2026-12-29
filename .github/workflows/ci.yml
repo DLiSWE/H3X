@@ -38,3 +38,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t h3x .
+      - name: Smoke test the image
+        run: |
+          docker volume create h3x-data
+          docker run --rm -v h3x-data:/var/lib/h3x h3x init --listen 0.0.0.0:5000
+          docker run -d --name h3x -v h3x-data:/var/lib/h3x h3x
+          sleep 3
+          docker exec h3x h3x publish --message "hello from CI"
+          docker exec h3x h3x tail --count 1 | grep "hello from CI"
+          docker stop h3x
+          docker logs h3x 2>&1 | grep "shutdown complete"

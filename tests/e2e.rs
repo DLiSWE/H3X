@@ -35,6 +35,8 @@ struct TestServer {
     cert_pem: String,
     key_pem: String,
     queue: EventQueue,
+    handle: h3x::ServerHandle,
+    metrics_addr: SocketAddr,
     shutdown: CancellationToken,
     task: JoinHandle<anyhow::Result<()>>,
 }
@@ -46,7 +48,7 @@ impl TestServer {
 
     async fn start_with(limits: Limits) -> Self {
         let cert = tls::self_signed(&["localhost".into(), "127.0.0.1".into()]).unwrap();
-        let queue = EventQueue::temporary(limits.visibility_timeout()).unwrap();
+        let queue = EventQueue::temporary(limits.queue_options()).unwrap();
         Self::launch(
             "127.0.0.1:0".parse().unwrap(),
             cert.cert_pem,
@@ -74,7 +76,7 @@ impl TestServer {
             )
             .unwrap();
             match Server::bind(addr, crypto, registry(), queue.clone(), limits.clone()) {
-                Ok(server) => break server,
+                Ok(server) => break server.with_metrics("127.0.0.1:0".parse().unwrap()).unwrap(),
                 Err(e) if attempts < 50 => {
                     attempts += 1;
                     let _ = e;
@@ -85,6 +87,8 @@ impl TestServer {
         };
 
         let addr = server.local_addr();
+        let handle = server.handle();
+        let metrics_addr = server.metrics_addr().unwrap();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(server.run(shutdown.clone()));
         Self {
@@ -92,6 +96,8 @@ impl TestServer {
             cert_pem,
             key_pem,
             queue,
+            handle,
+            metrics_addr,
             shutdown,
             task,
         }
@@ -191,7 +197,13 @@ async fn event_payload_and_metadata_survive_the_round_trip() {
         .with_metadata("unicode", "caf\u{e9} \u{1F680}");
     client.publish(sent.clone()).await.unwrap();
 
-    let got = client.fetch(&["orders"], 0, NO_WAIT).await.unwrap();
+    let before = h3x::protocol::now_ms();
+    let mut got = client.fetch(&["orders"], 0, NO_WAIT).await.unwrap();
+    // The server adds when it received the event and which delivery this is.
+    assert_eq!(got[0].delivery, 1);
+    assert!(got[0].received_ms > 0 && got[0].received_ms <= before);
+    got[0].received_ms = 0;
+    got[0].delivery = 0;
     assert_eq!(got, [sent]);
 }
 
@@ -650,7 +662,7 @@ async fn connections_beyond_the_limit_are_refused() {
 async fn raw_connection(server: &TestServer) -> (quinn::Endpoint, quinn::Connection) {
     let crypto = tls::client_crypto(&Roots::Pem(server.cert_pem.clone().into_bytes())).unwrap();
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    endpoint.set_default_client_config(tls::quic_client_config(crypto).unwrap());
     let conn = endpoint
         .connect(server.addr, "127.0.0.1")
         .unwrap()
@@ -715,7 +727,7 @@ async fn hostile_input_is_refused_without_harming_the_server() {
     let mut crypto = tls::client_crypto(&Roots::Pem(server.cert_pem.clone().into_bytes())).unwrap();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    endpoint.set_default_client_config(tls::quic_client_config(crypto).unwrap());
     assert!(
         endpoint
             .connect(server.addr, "127.0.0.1")
@@ -728,6 +740,271 @@ async fn hostile_input_is_refused_without_harming_the_server() {
     let client = server.alice().await;
     assert_eq!(
         client.fetch(&["orders"], 0, NO_WAIT).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_event_nobody_can_process_ends_up_in_the_dead_letters() {
+    let server = TestServer::start_with(Limits {
+        max_deliveries: 2,
+        ..Limits::default()
+    })
+    .await;
+    let producer = server.alice().await;
+    producer.publish(event("orders", 1)).await.unwrap();
+    producer.publish(event("orders", 2)).await.unwrap();
+
+    // Two consumers in a row take the first event and die without acking it.
+    for delivery in 1..=2 {
+        let consumer = server.alice().await;
+        let got = consumer
+            .fetch(&["orders"], 1, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(messages(&got), ["event 1"]);
+        assert_eq!(got[0].delivery, delivery);
+        consumer.close().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // The third is given the next event instead: the queue is not blocked.
+    let consumer = server.alice().await;
+    let got = consumer
+        .fetch(&["orders"], 10, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(messages(&got), ["event 2"]);
+    consumer.ack_all(&got).await.unwrap();
+
+    let stats = consumer.stats().await.unwrap();
+    let orders = stats.iter().find(|s| s.namespace == "orders").unwrap();
+    assert_eq!((orders.queued, orders.dead), (0, 1));
+
+    let dead = consumer.dead_letters("orders", 0).await.unwrap();
+    assert_eq!(messages(&dead), ["event 1"]);
+
+    // Another client's namespaces are off limits here too.
+    let denied = consumer.dead_letters("billing", 0).await;
+    assert!(matches!(
+        denied,
+        Err(Error::Rejected {
+            code: ErrorCode::Forbidden,
+            ..
+        })
+    ));
+    assert!(consumer.purge_dead("billing", &[]).await.is_err());
+
+    // Requeued, it is delivered again from a clean slate and can be acked.
+    assert_eq!(consumer.requeue_dead("orders", &[]).await.unwrap(), 1);
+    let got = consumer
+        .fetch(&["orders"], 10, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!((messages(&got), got[0].delivery), (vec!["event 1"], 1));
+    consumer.ack_all(&got).await.unwrap();
+    assert!(consumer.dead_letters("orders", 0).await.unwrap().is_empty());
+    assert_eq!(consumer.purge_dead("orders", &[]).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_full_namespace_pushes_back_on_publishers() {
+    let server = TestServer::start_with(Limits {
+        max_namespace_events: 5,
+        ..Limits::default()
+    })
+    .await;
+    let client = server.alice().await;
+    client
+        .publish_batch((0..5).map(|n| event("orders", n)).collect())
+        .await
+        .unwrap();
+
+    let refused = client.publish(event("orders", 5)).await;
+    let Err(Error::Rejected { code, message }) = refused else {
+        panic!("expected the publish to be refused, got {refused:?}");
+    };
+    assert_eq!(code, ErrorCode::QueueFull);
+    assert!(message.contains("orders"), "unhelpful message: {message}");
+    // A different namespace still has room.
+    client.publish(event("audit", 0)).await.unwrap();
+
+    let got = client.fetch(&["orders"], 2, Duration::ZERO).await.unwrap();
+    client.ack_all(&got).await.unwrap();
+    client.publish(event("orders", 5)).await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_events_are_never_delivered() {
+    let server = TestServer::start_with(Limits {
+        retention_secs: 1,
+        ..Limits::default()
+    })
+    .await;
+    let client = server.alice().await;
+    client.publish(event("orders", 1)).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    client.publish(event("orders", 2)).await.unwrap();
+
+    let got = client
+        .fetch(&["orders"], 10, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(messages(&got), ["event 2"]);
+}
+
+/// A plain HTTP GET, returning the status line and the body.
+async fn http_get(addr: SocketAddr, path: &str) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    (head.lines().next().unwrap().to_string(), body.to_string())
+}
+
+/// The value of an unlabelled or exactly-labelled metric line.
+fn metric(body: &str, name: &str) -> f64 {
+    body.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("metric {name} not found in:\n{body}"))
+}
+
+#[tokio::test]
+async fn the_monitoring_endpoint_reports_health_and_queue_metrics() {
+    let server = TestServer::start().await;
+    let client = server.alice().await;
+    client
+        .publish_batch((0..5).map(|n| event("orders", n)).collect())
+        .await
+        .unwrap();
+    let got = client.fetch(&["orders"], 2, NO_WAIT).await.unwrap();
+    client.ack(&got[0]).await.unwrap();
+    assert!(
+        Client::connect(server.config("alice", "the-wrong-token-entirely"))
+            .await
+            .is_err()
+    );
+
+    let (status, body) = http_get(server.metrics_addr, "/healthz").await;
+    assert_eq!(
+        (status.as_str(), body.as_str()),
+        ("HTTP/1.1 200 OK", "ok\n")
+    );
+
+    let (status, body) = http_get(server.metrics_addr, "/metrics").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        metric(&body, r#"h3x_queue_events{namespace="orders"}"#),
+        4.0
+    );
+    assert_eq!(
+        metric(&body, r#"h3x_queue_in_flight{namespace="orders"}"#),
+        1.0
+    );
+    assert_eq!(
+        metric(&body, r#"h3x_dead_letters{namespace="orders"}"#),
+        0.0
+    );
+    assert!(metric(&body, r#"h3x_queue_bytes{namespace="orders"}"#) > 0.0);
+    assert_eq!(metric(&body, "h3x_published_total"), 5.0);
+    assert_eq!(metric(&body, "h3x_delivered_total"), 2.0);
+    assert_eq!(metric(&body, "h3x_acked_total"), 1.0);
+    assert_eq!(metric(&body, "h3x_auth_failures_total"), 1.0);
+    assert_eq!(metric(&body, "h3x_connections"), 1.0);
+    // The same text is available in-process.
+    assert!(server.handle.metrics().contains("h3x_uptime_seconds"));
+
+    let (status, _) = http_get(server.metrics_addr, "/anything-else").await;
+    assert_eq!(status, "HTTP/1.1 404 Not Found");
+}
+
+#[tokio::test]
+async fn changing_the_clients_takes_effect_without_a_restart() {
+    let server = TestServer::start().await;
+    let alice = server.alice().await;
+    let bob = server.bob().await;
+    alice.publish(event("orders", 1)).await.unwrap();
+    bob.publish(event("billing", 1)).await.unwrap();
+
+    // New configuration: alice's token is rotated, bob is untouched and
+    // carol is new.
+    let mut clients = Registry::new();
+    clients.add(
+        "alice",
+        hash_token("alice-rotated-token-0002"),
+        vec!["orders".into(), "audit".into()],
+    );
+    clients.add("bob", hash_token(BOB_TOKEN), vec!["billing".into()]);
+    clients.add(
+        "carol",
+        hash_token("carol-secret-token-0003"),
+        vec!["orders".into()],
+    );
+    server.handle.set_clients(clients);
+
+    // bob's connection carries on undisturbed.
+    bob.publish(event("billing", 2)).await.unwrap();
+
+    // alice's open connection no longer counts, and her old token is refused.
+    let stale = alice.publish(event("orders", 2)).await;
+    assert!(matches!(stale, Err(Error::Auth(_))), "got {stale:?}");
+    assert!(
+        Client::connect(server.config("alice", ALICE_TOKEN))
+            .await
+            .is_err()
+    );
+
+    // The rotated token and the new client both work at once.
+    let alice = Client::connect(server.config("alice", "alice-rotated-token-0002"))
+        .await
+        .unwrap();
+    alice.publish(event("orders", 3)).await.unwrap();
+    let carol = Client::connect(server.config("carol", "carol-secret-token-0003"))
+        .await
+        .unwrap();
+    let got = carol.fetch(&["orders"], 10, NO_WAIT).await.unwrap();
+    assert_eq!(messages(&got), ["event 1", "event 3"]);
+}
+
+#[tokio::test]
+async fn a_new_certificate_is_served_to_new_connections_only() {
+    let server = TestServer::start().await;
+    let before = server.alice().await;
+
+    let renewed = tls::self_signed(&["localhost".into(), "127.0.0.1".into()]).unwrap();
+    server
+        .handle
+        .set_certificate(
+            tls::server_crypto(
+                tls::parse_certs(renewed.cert_pem.as_bytes()).unwrap(),
+                tls::parse_key(renewed.key_pem.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // The connection made before the change keeps working.
+    before.publish(event("orders", 1)).await.unwrap();
+
+    // A new client trusting only the old certificate is now refused...
+    assert!(
+        Client::connect(server.config("alice", ALICE_TOKEN))
+            .await
+            .is_err()
+    );
+    // ...and one trusting the new certificate gets in.
+    let config = server
+        .config("alice", ALICE_TOKEN)
+        .roots(Roots::Pem(renewed.cert_pem.into_bytes()));
+    let after = Client::connect(config).await.unwrap();
+    assert_eq!(
+        after.fetch(&["orders"], 10, NO_WAIT).await.unwrap().len(),
         1
     );
 }

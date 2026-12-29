@@ -1,0 +1,8 @@
+target
+.git
+.github
+.claude
+data
+.env
+*.pem
+h3x.toml

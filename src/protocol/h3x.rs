@@ -36,6 +36,14 @@ pub struct Event {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// Set by the server; whatever a publisher sends in these is ignored.
+    ///
+    /// when the server stored the event, Unix milliseconds
+    #[prost(uint64, tag = "8")]
+    pub received_ms: u64,
+    /// on a fetched event: 1 for its first delivery, 2 for the next, ...
+    #[prost(uint32, tag = "9")]
+    pub delivery: u32,
 }
 /// Request queued events, oldest first.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -71,6 +79,27 @@ pub struct AckBatch {
 pub struct EventsBatch {
     #[prost(message, repeated, tag = "1")]
     pub events: ::prost::alloc::vec::Vec<Event>,
+}
+/// Names dead letters of one namespace: events that were delivered the
+/// configured maximum number of times without being acked. Used by DEAD_LIST
+/// (which reads `limit`), DEAD_REQUEUE and DEAD_PURGE (which read `event_ids`).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeadLetters {
+    #[prost(string, tag = "1")]
+    pub namespace: ::prost::alloc::string::String,
+    /// Which ones to requeue or purge. Empty = all, at most 1000 per request:
+    /// repeat the request until the reply's count is 0.
+    #[prost(string, repeated, tag = "2")]
+    pub event_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// DEAD_LIST: maximum events to return; 0 = as many as fit
+    #[prost(uint32, tag = "3")]
+    pub limit: u32,
+}
+/// How many events a DEAD_REQUEUE or DEAD_PURGE acted on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Affected {
+    #[prost(uint64, tag = "1")]
+    pub count: u64,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Ping {
@@ -109,6 +138,12 @@ pub struct NamespaceStats {
     /// delivered to a consumer and awaiting its ack
     #[prost(uint64, tag = "3")]
     pub in_flight: u64,
+    /// dead letters
+    #[prost(uint64, tag = "4")]
+    pub dead: u64,
+    /// stored size of the queued events
+    #[prost(uint64, tag = "5")]
+    pub bytes: u64,
 }
 /// Queue depth for the namespaces granted to this connection.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -128,7 +163,10 @@ pub struct Frame {
     #[prost(enumeration = "FrameType", tag = "3")]
     pub r#type: i32,
     /// At most one payload per frame.
-    #[prost(oneof = "frame::Payload", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19")]
+    #[prost(
+        oneof = "frame::Payload",
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21"
+    )]
     pub payload: ::core::option::Option<frame::Payload>,
 }
 /// Nested message and enum types in `Frame`.
@@ -156,6 +194,10 @@ pub mod frame {
         Stats(super::Stats),
         #[prost(message, tag = "19")]
         AckBatch(super::AckBatch),
+        #[prost(message, tag = "20")]
+        DeadLetters(super::DeadLetters),
+        #[prost(message, tag = "21")]
+        Affected(super::Affected),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -176,6 +218,10 @@ pub enum FrameType {
     Stats = 12,
     StatsReply = 13,
     AckBatch = 14,
+    DeadList = 15,
+    DeadRequeue = 16,
+    DeadPurge = 17,
+    Affected = 18,
 }
 impl FrameType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -199,6 +245,10 @@ impl FrameType {
             Self::Stats => "FRAME_TYPE_STATS",
             Self::StatsReply => "FRAME_TYPE_STATS_REPLY",
             Self::AckBatch => "FRAME_TYPE_ACK_BATCH",
+            Self::DeadList => "FRAME_TYPE_DEAD_LIST",
+            Self::DeadRequeue => "FRAME_TYPE_DEAD_REQUEUE",
+            Self::DeadPurge => "FRAME_TYPE_DEAD_PURGE",
+            Self::Affected => "FRAME_TYPE_AFFECTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -219,6 +269,10 @@ impl FrameType {
             "FRAME_TYPE_STATS" => Some(Self::Stats),
             "FRAME_TYPE_STATS_REPLY" => Some(Self::StatsReply),
             "FRAME_TYPE_ACK_BATCH" => Some(Self::AckBatch),
+            "FRAME_TYPE_DEAD_LIST" => Some(Self::DeadList),
+            "FRAME_TYPE_DEAD_REQUEUE" => Some(Self::DeadRequeue),
+            "FRAME_TYPE_DEAD_PURGE" => Some(Self::DeadPurge),
+            "FRAME_TYPE_AFFECTED" => Some(Self::Affected),
             _ => None,
         }
     }
@@ -239,6 +293,8 @@ pub enum ErrorCode {
     Internal = 5,
     /// server is shutting down; retry elsewhere or later
     Unavailable = 6,
+    /// the namespace is at its size limit; retry once it drains
+    QueueFull = 7,
 }
 impl ErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -254,6 +310,7 @@ impl ErrorCode {
             Self::TooLarge => "ERROR_CODE_TOO_LARGE",
             Self::Internal => "ERROR_CODE_INTERNAL",
             Self::Unavailable => "ERROR_CODE_UNAVAILABLE",
+            Self::QueueFull => "ERROR_CODE_QUEUE_FULL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -266,6 +323,7 @@ impl ErrorCode {
             "ERROR_CODE_TOO_LARGE" => Some(Self::TooLarge),
             "ERROR_CODE_INTERNAL" => Some(Self::Internal),
             "ERROR_CODE_UNAVAILABLE" => Some(Self::Unavailable),
+            "ERROR_CODE_QUEUE_FULL" => Some(Self::QueueFull),
             _ => None,
         }
     }

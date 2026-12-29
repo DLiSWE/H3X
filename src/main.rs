@@ -51,8 +51,63 @@ enum Command {
         #[command(flatten)]
         conn: ConnArgs,
     },
+    /// Inspect, retry or delete dead letters: events that were delivered the
+    /// server's max_deliveries times without being acknowledged
+    Dead {
+        #[command(subcommand)]
+        action: DeadAction,
+    },
     /// Publish then consume a burst of events and report throughput
     Bench(BenchArgs),
+}
+
+#[derive(Subcommand)]
+enum DeadAction {
+    /// Print dead letters, oldest first, leaving them where they are
+    List {
+        #[command(flatten)]
+        target: DeadArgs,
+        /// Print one JSON object per line
+        #[arg(long)]
+        json: bool,
+        /// Show at most this many
+        #[arg(short, long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Put dead letters back in their queue for another round of deliveries
+    Requeue {
+        #[command(flatten)]
+        target: DeadArgs,
+        #[command(flatten)]
+        which: DeadSelection,
+    },
+    /// Delete dead letters for good
+    Purge {
+        #[command(flatten)]
+        target: DeadArgs,
+        #[command(flatten)]
+        which: DeadSelection,
+    },
+}
+
+#[derive(Args)]
+struct DeadArgs {
+    #[command(flatten)]
+    conn: ConnArgs,
+    /// Namespace whose dead letters to act on
+    #[arg(short, long, env = "H3X_CLIENT_NAMESPACE")]
+    namespace: String,
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct DeadSelection {
+    /// ID of a dead letter to act on (repeatable)
+    #[arg(long = "id")]
+    ids: Vec<String>,
+    /// Act on every dead letter in the namespace
+    #[arg(long)]
+    all: bool,
 }
 
 #[derive(Args)]
@@ -157,7 +212,8 @@ struct TailArgs {
     #[arg(long)]
     json: bool,
     /// Do not acknowledge events: they stay queued and are delivered again
-    /// after the server's visibility timeout
+    /// after the server's visibility timeout. Each look still counts as a
+    /// delivery towards the server's max_deliveries
     #[arg(long)]
     no_ack: bool,
     /// Exit after this many events
@@ -255,20 +311,77 @@ async fn run(command: Command) -> Result<()> {
                 .unwrap_or(0)
                 .max(9);
             println!(
-                "{:width$}  {:>8}  {:>9}",
-                "NAMESPACE", "QUEUED", "IN FLIGHT"
+                "{:width$}  {:>8}  {:>9}  {:>6}  {:>10}",
+                "NAMESPACE", "QUEUED", "IN FLIGHT", "DEAD", "SIZE"
             );
             for s in stats {
                 println!(
-                    "{:width$}  {:>8}  {:>9}",
-                    s.namespace, s.queued, s.in_flight
+                    "{:width$}  {:>8}  {:>9}  {:>6}  {:>10}",
+                    s.namespace,
+                    s.queued,
+                    s.in_flight,
+                    s.dead,
+                    human_bytes(s.bytes)
                 );
             }
             client.close().await;
             Ok(())
         }
+        Command::Dead { action } => dead(action).await,
         Command::Bench(args) => bench(args).await,
     }
+}
+
+async fn dead(action: DeadAction) -> Result<()> {
+    match action {
+        DeadAction::List {
+            target,
+            json,
+            limit,
+        } => {
+            let client = target.conn.connect().await?;
+            let events = client.dead_letters(&target.namespace, limit).await?;
+            for event in &events {
+                if json {
+                    println!("{}", event_json(event));
+                } else {
+                    println!("{}", event_line(event));
+                }
+            }
+            if events.is_empty() && !json {
+                println!("no dead letters in {:?}", target.namespace);
+            }
+            client.close().await;
+        }
+        DeadAction::Requeue { target, which } => {
+            let client = target.conn.connect().await?;
+            let moved = client.requeue_dead(&target.namespace, &which.ids).await?;
+            println!("requeued {moved} dead letter(s) in {:?}", target.namespace);
+            client.close().await;
+        }
+        DeadAction::Purge { target, which } => {
+            let client = target.conn.connect().await?;
+            let deleted = client.purge_dead(&target.namespace, &which.ids).await?;
+            println!("deleted {deleted} dead letter(s) in {:?}", target.namespace);
+            client.close().await;
+        }
+    }
+    Ok(())
+}
+
+/// A byte count as a short human-readable size.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 /// A 256-bit random token as hex.
@@ -361,8 +474,33 @@ idle_timeout_secs = 60
 visibility_timeout_secs = 30
 max_fetch_wait_secs = 30
 shutdown_grace_secs = 5
+# An event delivered this many times without an ack is set aside as a dead
+# letter (see `h3x dead --help`) instead of being delivered again.
+# 0 = redeliver forever.
+max_deliveries = 0
+# Most events and bytes one namespace may hold; publishes beyond either are
+# refused until consumers catch up. 0 = unlimited.
+max_namespace_events = 0
+max_namespace_bytes = 0
+# Queued events and dead letters older than this are deleted. 0 = keep.
+retention_secs = 0
+
+[storage]
+# true: a publish is confirmed only once it is on disk.
+# false: confirmed once written, on disk within about 50 ms. Much faster for
+# publishers that send one event at a time, but a crash or power loss can
+# drop the last few milliseconds of confirmed events.
+sync_publish = true
+
+# Uncomment for an HTTP monitoring endpoint: Prometheus metrics at /metrics
+# and a health check at /healthz. It has no authentication, so keep it on a
+# loopback or private address.
+# [metrics]
+# listen = "127.0.0.1:9090"
 
 # One entry per client. Generate credentials with `h3x token`.
+# Changes to the clients, and to the certificate files, are picked up within
+# a few seconds without a restart; everything else needs one.
 [[clients]]
 id = "{client_id}"
 # SHA-256 of the client's token, so the token itself is not stored here.
@@ -464,8 +602,92 @@ async fn server(config_path: &Path) -> Result<()> {
             shutdown.cancel();
         }
     });
+    tokio::spawn(watch_config(
+        config_path.to_path_buf(),
+        config,
+        server.handle(),
+        shutdown.clone(),
+    ));
 
     server.run(shutdown).await
+}
+
+/// How often the config file and certificate are checked for changes.
+const RELOAD_POLL: Duration = Duration::from_secs(2);
+
+/// Size and modification time of the files a reload reads, to notice changes.
+fn fingerprint(config_path: &Path, config: &Config) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    [config_path, &config.tls.cert, &config.tls.key]
+        .into_iter()
+        .map(|path| {
+            let meta = std::fs::metadata(path).ok()?;
+            Some((meta.len(), meta.modified().ok()?))
+        })
+        .collect()
+}
+
+/// Apply changes to the clients and the certificate while the server runs:
+/// whenever the config file or certificate files change, and on SIGHUP.
+async fn watch_config(
+    config_path: PathBuf,
+    mut running: Config,
+    handle: h3x::ServerHandle,
+    shutdown: CancellationToken,
+) {
+    let mut seen = fingerprint(&config_path, &running);
+    loop {
+        let asked = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = reload_signal() => true,
+            _ = tokio::time::sleep(RELOAD_POLL) => false,
+        };
+        let now = fingerprint(&config_path, &running);
+        if !asked && now == seen {
+            continue;
+        }
+        seen = now;
+
+        let reloaded = Config::load(&config_path)
+            .and_then(|new| handle.reload(&running, &new).map(|restart| (new, restart)));
+        match reloaded {
+            Ok((new, restart_only)) => {
+                tracing::info!(clients = new.clients.len(), "configuration reloaded");
+                if !restart_only.is_empty() {
+                    tracing::warn!(
+                        settings = restart_only.join(", "),
+                        "these settings changed but only take effect after a restart"
+                    );
+                }
+                // What is now in effect: the new clients and certificate,
+                // everything else as it was at start-up.
+                running.clients = new.clients;
+                running.tls = new.tls;
+                seen = fingerprint(&config_path, &running);
+            }
+            Err(e) => {
+                tracing::error!(
+                    "could not reload the configuration; keeping the current one: {e:#}"
+                );
+            }
+        }
+    }
+}
+
+/// Resolves when the operator asks for a reload (SIGHUP). Never, where
+/// there is no such signal.
+async fn reload_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::hangup()) {
+            Ok(mut hangup) => {
+                hangup.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    }
+    #[cfg(not(unix))]
+    std::future::pending::<()>().await
 }
 
 /// Resolves on Ctrl+C, or on SIGTERM where that exists.
@@ -512,13 +734,13 @@ async fn publish(args: PublishArgs) -> Result<()> {
 async fn tail(args: TailArgs) -> Result<()> {
     let client = args.conn.connect().await?;
     let mut subscription = client.subscribe(&args.namespaces);
-    if let Some(count) = args.count {
-        // Do not take more from the queue than will be printed.
-        subscription = subscription.batch(count.min(32) as u32);
-    }
     let mut seen = 0u64;
 
     loop {
+        if let Some(count) = args.count {
+            // Do not take more from the queue than will be printed.
+            subscription.set_batch((count - seen).min(32) as u32);
+        }
         let event = tokio::select! {
             event = subscription.next() => event?,
             _ = tokio::signal::ctrl_c() => break,
@@ -563,6 +785,9 @@ fn event_line(event: &Event) -> String {
         line.push_str(&format!("  {key}={value}"));
     }
     line.push_str(&format!("  id={}", event.id));
+    if event.delivery > 1 {
+        line.push_str(&format!("  delivery={}", event.delivery));
+    }
     line
 }
 
@@ -574,6 +799,8 @@ fn event_json(event: &Event) -> String {
         "message": event.message,
         "timestamp": event.timestamp,
         "metadata": event.metadata,
+        "received_ms": event.received_ms,
+        "delivery": event.delivery,
     });
     // Text payloads are shown as text; anything else as hex.
     match std::str::from_utf8(&event.data) {

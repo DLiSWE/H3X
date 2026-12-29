@@ -6,7 +6,10 @@ Producers publish events into a namespace. The server stores them on disk and ha
 
 - **Durable**: a publish is confirmed only after the event is on disk.
 - **At-least-once delivery**: unacknowledged events are redelivered, and a consumer that disconnects gives its events back at once.
+- **Dead letters**: an event that keeps failing can be set aside after a set number of deliveries, then inspected, retried or deleted.
+- **Bounded**: optional per-namespace size limits push back on publishers, and optional retention deletes old events.
 - **Encrypted and authenticated**: TLS 1.3 over QUIC, a token per client, and each client confined to the namespaces it was granted.
+- **Operable**: Prometheus metrics and a health check, clients and certificates changed without a restart, a Dockerfile.
 - **One binary**: server, admin commands and a command-line client are all `h3x`. There is also a Rust client library.
 
 It is a single-node broker. Read [Limitations](#limitations) before depending on it.
@@ -53,9 +56,10 @@ h3x tail
 `tail` prints each event and acknowledges it, then keeps waiting for more. Stop it with Ctrl+C. Other commands worth knowing:
 
 ```sh
-h3x stats    # how many events are queued in each of your namespaces
-h3x ping     # round-trip time to the server
-h3x bench    # publish and consume a burst, report throughput (needs an empty namespace)
+h3x stats        # queued, in-flight and dead-letter counts for each of your namespaces
+h3x dead list    # events set aside after too many failed deliveries
+h3x ping         # round-trip time to the server
+h3x bench        # publish and consume a burst, report throughput (needs an empty namespace)
 ```
 
 Every command has `--help`.
@@ -67,9 +71,31 @@ Every command has `--help`.
 3. **Ack.** The consumer acknowledges each event when it is done with it, and the server deletes it.
 4. **Redelivery.** An in-flight event that is not acknowledged within the visibility timeout (30 seconds by default) becomes available again. If the consumer's connection closes, its in-flight events are released immediately.
 
+Each delivered event carries a `delivery` number: 1 the first time, 2 on the first redelivery, and so on.
+
 The consequence is that a consumer can see the same event more than once: after a crash, a slow handler or a lost acknowledgement. Handlers must tolerate that, for example by keying their work on the event ID.
 
 Several consumers may read the same namespace; each event goes to one of them. With more than one consumer, or after a redelivery, strict ordering is not guaranteed.
+
+### Dead letters
+
+By default an event is redelivered until something acknowledges it, so one event that always crashes its consumer is retried forever. Set `max_deliveries` in the server's `[limits]` to stop that: an event delivered that many times without an acknowledgement is moved to its namespace's dead letters, and the events behind it carry on.
+
+```sh
+h3x dead list                 # see what was set aside
+h3x dead requeue --id <id>    # put one back for another round of deliveries
+h3x dead requeue --all
+h3x dead purge --all          # delete them for good
+```
+
+A consumer that disconnects or times out has used up one delivery for every event it was holding, including ones it had fetched but not yet started on. Leave some headroom: a `max_deliveries` of 5 to 10 is typical. Reading with `h3x tail --no-ack` counts as a delivery too.
+
+### Limits and retention
+
+- `max_namespace_events` and `max_namespace_bytes` cap what one namespace may hold. A publish that would exceed either is refused with a `QUEUE_FULL` error, and nothing already stored is dropped. Publishers should wait and retry.
+- `retention_secs` deletes queued events and dead letters older than that, acknowledged or not.
+
+All three are off (0) by default.
 
 ## Using it from Rust
 
@@ -108,7 +134,9 @@ async fn main() -> Result<(), h3x::Error> {
 }
 ```
 
-The client reconnects and signs in again by itself when the connection drops, and a subscription keeps retrying with backoff while the server is away. `publish_batch`, `fetch` and `ack_all` handle many events per round trip.
+The client reconnects and signs in again by itself when the connection drops, and a subscription keeps retrying with backoff while the server is away. `publish_batch`, `fetch` and `ack_all` handle many events per round trip, and `dead_letters`, `requeue_dead` and `purge_dead` manage dead letters.
+
+Let `Event::new` or the server choose event IDs unless you need your own. The generated IDs are time-ordered (UUID version 7), which the server's ID index handles several times faster than random ones.
 
 [examples/quickstart.rs](examples/quickstart.rs) is a complete program that starts a server in-process and runs a producer and a consumer against it:
 
@@ -135,6 +163,16 @@ idle_timeout_secs = 60
 visibility_timeout_secs = 30   # unacked events are redelivered after this
 max_fetch_wait_secs = 30       # longest a fetch may wait for events
 shutdown_grace_secs = 5        # time given to requests in progress on shutdown
+max_deliveries = 0             # deliveries before an event becomes a dead letter; 0 = no limit
+max_namespace_events = 0       # most events per namespace; 0 = unlimited
+max_namespace_bytes = 0        # most bytes per namespace; 0 = unlimited
+retention_secs = 0             # delete events older than this; 0 = keep until acked
+
+[storage]
+sync_publish = true            # see "Durability and speed" below
+
+[metrics]                      # optional; leave out for no monitoring endpoint
+listen = "127.0.0.1:9090"
 
 [[clients]]
 id = "billing"
@@ -150,7 +188,7 @@ Each `[[clients]]` entry is one credential and the namespaces it may publish to 
 h3x token
 ```
 
-prints a new random token and its SHA-256. Put the hash in the config as `token_sha256`, give the token to the client, and restart the server. Storing the hash means the config file does not contain anything a reader could sign in with. (`token = "…"` with the plain token, at least 16 characters, is accepted too.)
+prints a new random token and its SHA-256. Put the hash in the config as `token_sha256` and give the token to the client. The server notices the change within a few seconds; no restart is needed. Storing the hash means the config file does not contain anything a reader could sign in with. (`token = "…"` with the plain token, at least 16 characters, is accepted too.)
 
 Namespaces and event IDs may be up to 128 characters. Namespaces use letters, digits and `. _ : -`.
 
@@ -159,6 +197,23 @@ Namespaces and event IDs may be up to 128 characters. Namespaces use letters, di
 `h3x init` creates a self-signed certificate, and clients are told to trust exactly that certificate with `--ca cert.pem` (`H3X_CA`). Use `h3x init --host queue.example.com` to include the name or address remote clients will connect to.
 
 With a certificate from a public CA, clients need no `--ca`: they trust the usual web roots by default.
+
+### Changing the configuration while running
+
+The server re-reads its config file and certificate files when they change (it checks every two seconds, and on `SIGHUP` on Unix). Two things are applied live:
+
+- **Clients.** New clients can connect at once. A connection whose client was removed, or whose token or namespaces were changed, is made to sign in again with the new credentials.
+- **The certificate.** New connections get the new certificate; existing ones are not disturbed. A renewal tool only has to replace the files.
+
+Every other setting needs a restart, and the server logs a warning naming the ones that changed. If the new file is invalid, the server logs the error and keeps running on what it had.
+
+### Durability and speed
+
+With `sync_publish = true`, the default, a publish is confirmed only after a disk sync, so a confirmed event survives a crash or power loss. Publishers running at the same time, and batches, share syncs; a single publisher sending one event at a time is limited by how fast the disk syncs.
+
+With `sync_publish = false`, a publish is confirmed once written and reaches the disk within about 50 ms. That is several times faster for one-at-a-time publishers. The cost is that if the server process is killed or the machine loses power, the events confirmed in those last milliseconds can be lost. A normal shutdown loses nothing.
+
+Acknowledgements are never synced one by one in either mode: losing one in a crash only means the event is delivered again.
 
 ## Client settings
 
@@ -180,9 +235,21 @@ Useful options: `publish --id` (for safe retries), `--data-file`, `--meta key=va
 - **Network.** QUIC runs over UDP. Open the listen port for UDP in firewalls and security groups.
 - **Shutdown.** On Ctrl+C or SIGTERM the server stops accepting work, lets requests in progress finish (up to `shutdown_grace_secs`), and closes. Killing it outright loses nothing that was confirmed to a publisher.
 - **Logs** go to standard error. Set `H3X_LOG` to `debug`, `info` (the default), `warn` or `error`.
+- **Monitoring.** With a `[metrics]` section, the server answers plain HTTP on that address: `/metrics` in the Prometheus text format and `/healthz` (200 while serving, 503 while shutting down). Metrics cover queue depth, in-flight events, bytes and dead letters per namespace, plus totals for published, delivered, redelivered, acknowledged, dead-lettered, expired and refused events, authentication failures and open connections. The endpoint has no authentication and shows namespace names, so keep it on a loopback or private address.
 - **Backups.** Stop the server and copy `data/h3x.redb`.
 - **One server per data directory.** A second server pointed at the same database refuses to start.
 - **Sizes.** A single event may be up to about 4 MiB.
+
+### Docker
+
+```sh
+docker build -t h3x .
+docker volume create h3x-data
+docker run --rm -v h3x-data:/var/lib/h3x h3x init --listen 0.0.0.0:5000 --host queue.example.com
+docker run -d --name h3x -p 5000:5000/udp -v h3x-data:/var/lib/h3x h3x
+```
+
+The first `run` writes the config, certificate and client settings into the volume; the second starts the server. Note the `/udp` on the port. `docker stop` shuts the server down cleanly. To try it from inside the container: `docker exec h3x h3x publish --message hello`.
 
 ## Protocol
 
@@ -204,7 +271,7 @@ The end-to-end tests in [tests/e2e.rs](tests/e2e.rs) run a real server and real 
 | `src/protocol/` | Generated messages, framing, validation |
 | `src/state/queue.rs` | The durable queue |
 | `src/state/registry.rs` | Clients, tokens and sessions |
-| `src/server/` | Connection handling and request handlers |
+| `src/server/` | Connection handling, request handlers, metrics endpoint |
 | `src/client/` | Client library |
 | `src/config.rs`, `src/tls.rs` | Configuration and TLS setup |
 | `src/main.rs` | The `h3x` command |
@@ -212,13 +279,20 @@ The end-to-end tests in [tests/e2e.rs](tests/e2e.rs) run a real server and real 
 ## Limitations
 
 - **Single node.** There is no replication or failover. If the machine or its disk is lost, so are the queued events.
-- **Throughput is bounded by disk syncs.** Every publish waits for a sync. Concurrent publishers and batches share syncs; one publisher sending single events one after another gets a few hundred per second on an ordinary SSD. On the development machine, batches of 500 small events ran at roughly 15,000 events per second.
-- **In-flight state is in memory.** After a server restart, every unacknowledged event is immediately available again, whatever its visibility timeout was.
-- **No dead-letter queue.** An event that a consumer can never process is redelivered indefinitely until something acknowledges it.
-- **No retention or size limits.** Events stay until acknowledged, and the database grows with the backlog.
-- **Configuration is read at startup.** Adding a client or rotating a certificate needs a restart.
-- **No metrics endpoint.** Queue depth is available through `h3x stats`; everything else is in the logs.
-- **Dependencies.** The QUIC and TLS libraries (quinn 0.10, rustls 0.21) are a major version behind the current releases.
+- **Throughput.** Measured on the development machine (Windows, SSD, 256-byte events, one client; see `h3x bench`):
+
+  | | Publish | Consume |
+  | --- | --- | --- |
+  | 500 events per request | about 63,000/s | about 137,000/s |
+  | One event per request | about 600/s | about 2,400/s |
+  | One event per request, `sync_publish = false` | about 2,600/s | about 1,800/s |
+
+  One-at-a-time publishing with the default settings is limited by disk syncs. Event IDs you choose yourself, if they are random rather than roughly increasing, make publishing and acknowledging several times slower once the queue is large.
+- **In-flight state and delivery counts are in memory.** After a server restart, every unacknowledged event is immediately available again and its delivery count starts from zero.
+- **Dead-lettering is coarse.** A delivery is counted when an event is handed to a consumer, so events a crashed consumer was holding but had not started on are counted too.
+- **No ordering guarantee across redeliveries or multiple consumers**, and no fan-out: each event goes to one consumer.
+- **Most settings need a restart.** Only clients and the certificate are reloaded live.
+- **TLS has no post-quantum key exchange.** The crypto backend is `ring`, chosen because it builds with nothing but a Rust toolchain; the alternative needs extra build tools on Windows.
 - **Databases from earlier versions** of this project (the `sled` format) are not read.
 
 ## License

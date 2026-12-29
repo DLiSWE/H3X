@@ -17,9 +17,10 @@ pub const MAX_EVENT_BYTES: usize = MAX_FRAME_BYTES - 1024;
 /// Byte budget for the events in one EventsBatch frame.
 pub const MAX_BATCH_BYTES: usize = MAX_FRAME_BYTES - 512;
 
-/// Bytes one event adds to an EventsBatch beyond its own encoding
-/// (field tag plus length varint).
-pub const PER_EVENT_OVERHEAD: usize = 6;
+/// Most bytes one event adds to an EventsBatch beyond its stored encoding:
+/// its field tag and length varint, plus the `delivery` field the server
+/// sets when handing it out.
+pub const PER_EVENT_OVERHEAD: usize = 12;
 
 impl Frame {
     /// Read one frame. Returns `Ok(None)` on a clean end of stream before any

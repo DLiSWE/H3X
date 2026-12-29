@@ -64,13 +64,27 @@ fn ok(dir: &Path, args: &[&str]) -> String {
     stdout(&output)
 }
 
-/// A UDP port that was free a moment ago.
+/// A UDP port for a test server.
+///
+/// Asking the OS for "any free port" and then releasing it is not safe here:
+/// the clients these tests run get their own ports from the same pool, and
+/// one of them can take the port before the server binds it. So ports come
+/// from a range the OS does not hand out by itself, each used at most once
+/// per test run.
 fn free_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const BASE: u16 = 20_000;
+    const SPAN: u16 = 10_000;
+
+    let start = (std::process::id() % u32::from(SPAN)) as u16;
+    loop {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = BASE + (start.wrapping_add(offset.wrapping_mul(7))) % SPAN;
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// A running `h3x server`, killed (not shut down) when dropped.
@@ -194,7 +208,7 @@ fn a_new_user_can_init_serve_publish_and_tail() {
 
     let stats = ok(dir, &["stats"]);
     let row: Vec<&str> = stats.lines().nth(1).unwrap().split_whitespace().collect();
-    assert_eq!(row, ["orders", "2", "0"], "{stats}");
+    assert_eq!(row[..4], ["orders", "2", "0", "0"], "{stats}");
 
     // Events come out oldest first, with everything that went in.
     let lines = ok(dir, &["tail", "--json", "--count", "2"]);
@@ -218,7 +232,8 @@ fn a_new_user_can_init_serve_publish_and_tail() {
             .nth(1)
             .unwrap()
             .split_whitespace()
-            .eq(["orders", "0", "0"]),
+            .take(4)
+            .eq(["orders", "0", "0", "0"]),
         "{stats}"
     );
 
@@ -338,4 +353,148 @@ fn acknowledged_publishes_survive_the_server_being_killed() {
         .collect();
     let expected: Vec<String> = (3..20).map(|n| format!("id-{n}")).collect();
     assert_eq!(ids, expected);
+}
+
+/// An operator's view of a poison message: it is set aside after the
+/// configured number of deliveries, can be inspected, retried and deleted.
+#[test]
+fn dead_letters_can_be_listed_requeued_and_purged() {
+    let workspace = Workspace::new("dead");
+    let dir = workspace.0.as_path();
+    init(dir, free_port());
+
+    // Allow each event two deliveries.
+    let config_path = dir.join("h3x.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    assert!(config.contains("max_deliveries = 0"));
+    std::fs::write(
+        &config_path,
+        config.replace("max_deliveries = 0", "max_deliveries = 2"),
+    )
+    .unwrap();
+    let _server = ServerProcess::start(dir);
+
+    ok(dir, &["publish", "-m", "poison", "--id", "bad"]);
+    ok(dir, &["publish", "-m", "healthy", "--id", "good"]);
+
+    // Two looks without an ack use up the first event's deliveries...
+    for _ in 0..2 {
+        let seen = ok(dir, &["tail", "--no-ack", "--count", "1"]);
+        assert!(seen.contains("poison"), "{seen}");
+    }
+    // ...so the next consumer gets the event behind it.
+    let seen = ok(dir, &["tail", "--count", "1"]);
+    assert!(seen.contains("healthy"), "{seen}");
+
+    let stats = ok(dir, &["stats"]);
+    let row: Vec<&str> = stats.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(row[..4], ["orders", "0", "0", "1"], "{stats}");
+
+    let listed = ok(dir, &["dead", "list"]);
+    assert!(
+        listed.contains("poison") && listed.contains("id=bad"),
+        "{listed}"
+    );
+
+    // Choosing nothing is refused rather than guessed at.
+    assert!(!run(dir, &["dead", "requeue"]).status.success());
+
+    assert_eq!(
+        ok(dir, &["dead", "requeue", "--id", "bad"]),
+        "requeued 1 dead letter(s) in \"orders\""
+    );
+    let seen = ok(dir, &["tail", "--no-ack", "--count", "1"]);
+    assert!(seen.contains("poison"), "{seen}");
+    ok(dir, &["tail", "--no-ack", "--count", "1"]);
+    // Out of deliveries again: the next consumer is not held up by it.
+    ok(dir, &["publish", "-m", "healthy again"]);
+    let seen = ok(dir, &["tail", "--count", "1"]);
+    assert!(seen.contains("healthy again"), "{seen}");
+    // This time delete it.
+    assert_eq!(
+        ok(dir, &["dead", "purge", "--all"]),
+        "deleted 1 dead letter(s) in \"orders\""
+    );
+    assert!(ok(dir, &["dead", "list"]).contains("no dead letters"));
+}
+
+/// Editing the config file while the server runs adds a client, with no
+/// restart; a broken edit is ignored and the server keeps serving.
+#[test]
+fn clients_added_to_the_config_file_can_connect_without_a_restart() {
+    let workspace = Workspace::new("reload");
+    let dir = workspace.0.as_path();
+    init(dir, free_port());
+    let _server = ServerProcess::start(dir);
+    ok(dir, &["publish", "-m", "before"]);
+
+    let newcomer = [
+        "--client-id",
+        "reports",
+        "--token",
+        "reports-token-0123456789",
+    ];
+    let ping_as_newcomer = || {
+        let mut args = vec!["ping", "--count", "1"];
+        args.extend(newcomer);
+        run(dir, &args)
+    };
+    assert!(!ping_as_newcomer().status.success());
+
+    let config_path = dir.join("h3x.toml");
+    let original = std::fs::read_to_string(&config_path).unwrap();
+
+    // A broken file must not take the server down or lock anyone out.
+    std::fs::write(&config_path, "this is not valid = [toml").unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    ok(dir, &["publish", "-m", "during a broken config"]);
+
+    let added = format!(
+        "{original}\n[[clients]]\nid = \"reports\"\ntoken = \"reports-token-0123456789\"\nnamespaces = [\"orders\"]\n"
+    );
+    std::fs::write(&config_path, added).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !ping_as_newcomer().status.success() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the new client was never accepted"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // The original client is still welcome.
+    let seen = ok(dir, &["tail", "--count", "2"]);
+    assert!(
+        seen.contains("before") && seen.contains("during a broken config"),
+        "{seen}"
+    );
+}
+
+#[test]
+fn the_benchmark_runs_and_leaves_the_namespace_empty() {
+    let workspace = Workspace::new("bench");
+    let dir = workspace.0.as_path();
+    init(dir, free_port());
+    let _server = ServerProcess::start(dir);
+
+    let report = ok(
+        dir,
+        &["bench", "--events", "600", "--batch", "50", "--size", "128"],
+    );
+    assert!(
+        report.contains("publish: 600 events") && report.contains("consume: 600 events"),
+        "{report}"
+    );
+
+    let stats = ok(dir, &["stats"]);
+    assert!(
+        stats
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .take(4)
+            .eq(["orders", "0", "0", "0"]),
+        "{stats}"
+    );
 }

@@ -67,21 +67,32 @@ impl Frame {
     }
 }
 
+/// A new unique event ID: a version 7 UUID.
+///
+/// These start with the time they were made, so events published around the
+/// same time have neighbouring IDs. That matters to the server, which keeps
+/// an index by ID: neighbouring IDs touch the same few index pages, while
+/// random ones (such as version 4 UUIDs) scatter writes across all of it and
+/// publish several times slower.
+pub fn new_event_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
 impl Event {
-    /// A new event with a fresh UUID and the current time.
+    /// A new event with a fresh ID and the current time.
     pub fn new(
         namespace: impl Into<String>,
         kind: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
         Event {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: new_event_id(),
             namespace: namespace.into(),
             r#type: kind.into(),
             message: message.into(),
             data: Vec::new(),
             timestamp: (now_ms() / 1000) as i64,
-            metadata: Default::default(),
+            ..Default::default()
         }
     }
 

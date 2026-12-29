@@ -35,8 +35,8 @@ use tokio::sync::Mutex;
 
 use crate::protocol::frame::{MAX_BATCH_BYTES, MAX_EVENT_BYTES, PER_EVENT_OVERHEAD};
 use crate::protocol::h3x::{
-    AckBatch, AckEvent, Auth, ErrorCode, Event, EventsBatch, FetchEvents, Frame, FrameType,
-    NamespaceStats, Ping, frame::Payload,
+    AckBatch, AckEvent, Auth, DeadLetters, ErrorCode, Event, EventsBatch, FetchEvents, Frame,
+    FrameType, NamespaceStats, Ping, frame::Payload,
 };
 use crate::protocol::now_ms;
 use crate::tls::{self, Roots};
@@ -202,7 +202,8 @@ impl Client {
                     .try_into()
                     .expect("30s is a valid timeout"),
             ));
-        let mut quic = quinn::ClientConfig::new(Arc::new(crypto));
+        let mut quic =
+            tls::quic_client_config(crypto).map_err(|e| Error::Config(format!("{e:#}")))?;
         quic.transport_config(Arc::new(transport));
 
         let client = Self {
@@ -499,6 +500,59 @@ impl Client {
         }
     }
 
+    /// Dead letters of `namespace`, oldest first: events that were delivered
+    /// the server's `max_deliveries` times without being acked. They stay
+    /// where they are. `limit` 0 means as many as fit in one reply.
+    pub async fn dead_letters(&self, namespace: &str, limit: u32) -> Result<Vec<Event>> {
+        let frame = dead_frame(FrameType::DeadList, namespace, &[], limit);
+        let reply = self.request_one(frame, self.config.request_timeout).await?;
+        match reply.payload {
+            Some(Payload::EventsBatch(batch)) if reply.kind() == FrameType::EventsBatch => {
+                Ok(batch.events)
+            }
+            _ => Err(unexpected(&reply, "DeadList")),
+        }
+    }
+
+    /// Put dead letters back at the end of their queue for another round of
+    /// deliveries. No IDs means all of them. Returns how many were moved.
+    pub async fn requeue_dead(&self, namespace: &str, event_ids: &[String]) -> Result<u64> {
+        self.change_dead(FrameType::DeadRequeue, namespace, event_ids)
+            .await
+    }
+
+    /// Delete dead letters for good. No IDs means all of them. Returns how
+    /// many were deleted.
+    pub async fn purge_dead(&self, namespace: &str, event_ids: &[String]) -> Result<u64> {
+        self.change_dead(FrameType::DeadPurge, namespace, event_ids)
+            .await
+    }
+
+    async fn change_dead(
+        &self,
+        kind: FrameType,
+        namespace: &str,
+        event_ids: &[String],
+    ) -> Result<u64> {
+        let mut total = 0;
+        // The server acts on a bounded number per request; when asked for
+        // "all", keep going until nothing is left.
+        loop {
+            let frame = dead_frame(kind, namespace, event_ids, 0);
+            let reply = self.request_one(frame, self.config.request_timeout).await?;
+            let count = match reply.payload {
+                Some(Payload::Affected(affected)) if reply.kind() == FrameType::Affected => {
+                    affected.count
+                }
+                _ => return Err(unexpected(&reply, "dead letter request")),
+            };
+            total += count;
+            if count == 0 || !event_ids.is_empty() {
+                return Ok(total);
+            }
+        }
+    }
+
     /// A never-ending stream of events from `namespaces`. See `Subscription`.
     pub fn subscribe<S: AsRef<str>>(&self, namespaces: &[S]) -> Subscription<'_> {
         Subscription {
@@ -544,6 +598,13 @@ impl Subscription<'_> {
     pub fn batch(mut self, batch: u32) -> Self {
         self.batch = batch.max(1);
         self
+    }
+
+    /// Change how many events the next fetch asks for. Useful for a consumer
+    /// that is about to stop: events fetched but never processed go back to
+    /// the queue with a delivery counted against them.
+    pub fn set_batch(&mut self, batch: u32) {
+        self.batch = batch.max(1);
     }
 
     /// How long each request waits on the server for events (default 20s).
@@ -605,7 +666,7 @@ impl Backoff {
 /// Give the event an ID if it has none and check it is small enough to send.
 fn prepare(event: &mut Event) -> Result<()> {
     if event.id.is_empty() {
-        event.id = uuid::Uuid::new_v4().to_string();
+        event.id = crate::protocol::new_event_id();
     }
     let size = event.encoded_len();
     if size > MAX_EVENT_BYTES {
@@ -615,6 +676,17 @@ fn prepare(event: &mut Event) -> Result<()> {
         });
     }
     Ok(())
+}
+
+fn dead_frame(kind: FrameType, namespace: &str, event_ids: &[String], limit: u32) -> Frame {
+    Frame::new(
+        kind,
+        Some(Payload::DeadLetters(DeadLetters {
+            namespace: namespace.to_string(),
+            event_ids: event_ids.to_vec(),
+            limit,
+        })),
+    )
 }
 
 fn ack_frame(namespace: &str, event_id: &str) -> Frame {
@@ -653,7 +725,7 @@ async fn exchange(conn: &Connection, frames: &[Frame]) -> std::result::Result<Ve
         }
     }
 
-    let _ = send.finish().await;
+    let _ = send.finish();
     Ok(replies)
 }
 

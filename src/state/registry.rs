@@ -39,7 +39,8 @@ struct Client {
     namespaces: Vec<String>,
 }
 
-/// The set of registered clients. Built once at start-up and then read-only.
+/// The set of registered clients. Read-only once built; a config reload
+/// replaces the whole set.
 #[derive(Default)]
 pub struct Registry {
     clients: HashMap<String, Client>,
@@ -113,6 +114,20 @@ impl Registry {
         Some(Granted {
             client_id: auth.client_id.clone(),
             namespaces,
+            token_hash: client.token_hash,
+        })
+    }
+
+    /// Whether a grant made earlier would still be made now: the client is
+    /// still registered with the same token and still has every namespace
+    /// it was granted. Used after the registry is replaced by a config reload.
+    pub fn still_grants(&self, granted: &Granted) -> bool {
+        self.clients.get(&granted.client_id).is_some_and(|client| {
+            bool::from(client.token_hash.ct_eq(&granted.token_hash))
+                && granted
+                    .namespaces
+                    .iter()
+                    .all(|ns| client.namespaces.contains(ns))
         })
     }
 }
@@ -122,6 +137,8 @@ impl Registry {
 pub struct Granted {
     pub client_id: String,
     pub namespaces: HashSet<String>,
+    /// Hash of the token the client proved it holds.
+    token_hash: TokenHash,
 }
 
 impl Granted {

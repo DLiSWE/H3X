@@ -15,6 +15,9 @@ package h3x;
 //   ACK_BATCH     -> ACK (all processed)     | NACK (error, none processed)
 //   PING          -> PONG
 //   STATS         -> STATS_REPLY (stats)     | NACK (error)
+//   DEAD_LIST     -> EVENTS_BATCH            | NACK (error)
+//   DEAD_REQUEUE  -> AFFECTED (count)        | NACK (error)
+//   DEAD_PURGE    -> AFFECTED (count)        | NACK (error)
 //
 // AUTH must succeed on a connection before anything else is accepted on it.
 
@@ -34,6 +37,10 @@ enum FrameType {
   FRAME_TYPE_STATS        = 12;
   FRAME_TYPE_STATS_REPLY  = 13;
   FRAME_TYPE_ACK_BATCH    = 14;
+  FRAME_TYPE_DEAD_LIST    = 15;
+  FRAME_TYPE_DEAD_REQUEUE = 16;
+  FRAME_TYPE_DEAD_PURGE   = 17;
+  FRAME_TYPE_AFFECTED     = 18;
 }
 
 enum ErrorCode {
@@ -44,6 +51,7 @@ enum ErrorCode {
   ERROR_CODE_TOO_LARGE       = 4; // event over the size limit
   ERROR_CODE_INTERNAL        = 5; // server-side failure; safe to retry
   ERROR_CODE_UNAVAILABLE     = 6; // server is shutting down; retry elsewhere or later
+  ERROR_CODE_QUEUE_FULL      = 7; // the namespace is at its size limit; retry once it drains
 }
 
 // -------- Payload Messages --------
@@ -68,6 +76,9 @@ message Event {
   bytes  data       = 5; // arbitrary serialized payload
   int64  timestamp  = 6; // Unix seconds
   map<string,string> metadata = 7;
+  // Set by the server; whatever a publisher sends in these is ignored.
+  uint64 received_ms = 8; // when the server stored the event, Unix milliseconds
+  uint32 delivery    = 9; // on a fetched event: 1 for its first delivery, 2 for the next, ...
 }
 
 // Request queued events, oldest first.
@@ -97,6 +108,22 @@ message EventsBatch {
   repeated Event events = 1;
 }
 
+// Names dead letters of one namespace: events that were delivered the
+// configured maximum number of times without being acked. Used by DEAD_LIST
+// (which reads `limit`), DEAD_REQUEUE and DEAD_PURGE (which read `event_ids`).
+message DeadLetters {
+  string namespace = 1;
+  // Which ones to requeue or purge. Empty = all, at most 1000 per request:
+  // repeat the request until the reply's count is 0.
+  repeated string event_ids = 2;
+  uint32 limit = 3; // DEAD_LIST: maximum events to return; 0 = as many as fit
+}
+
+// How many events a DEAD_REQUEUE or DEAD_PURGE acted on.
+message Affected {
+  uint64 count = 1;
+}
+
 message Ping {
   uint64 timestamp_ms = 1; // client send time
   uint64 seq          = 2;
@@ -118,6 +145,8 @@ message NamespaceStats {
   string namespace = 1;
   uint64 queued    = 2; // stored and not yet acked (includes in_flight)
   uint64 in_flight = 3; // delivered to a consumer and awaiting its ack
+  uint64 dead      = 4; // dead letters
+  uint64 bytes     = 5; // stored size of the queued events
 }
 
 // Queue depth for the namespaces granted to this connection.
@@ -144,5 +173,7 @@ message Frame {
     Error       error        = 17;
     Stats       stats        = 18;
     AckBatch    ack_batch    = 19;
+    DeadLetters dead_letters = 20;
+    Affected    affected     = 21;
   }
 }
